@@ -1,0 +1,31 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.env
+.venv/
+
+# Runtime artifacts (sqlite/state created at bot startup)
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+positions.json
+positions_state.json
+
+# One-off source-rewrite staging artifacts
+scripts/p0p1_chunks/
+
+compileall.log
+*.log
+
+# Generated synthetic replay dashboard report (not a research fixture)
+docs/deployment/nightly_replay_summary.json
+
+# Local backups contain trading state and must never enter Git.
+backups/

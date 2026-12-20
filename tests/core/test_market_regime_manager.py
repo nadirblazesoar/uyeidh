@@ -1,0 +1,276 @@
+import time
+
+from nifty_scalper_bot.core.market_regime import RegimeSnapshot
+from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager
+from nifty_scalper_bot.data.market_regime import MarketRegimeDetector
+
+
+def _make_snapshot(regime: str, confidence: float) -> RegimeSnapshot:
+    return RegimeSnapshot(
+        symbol="NIFTY",
+        regime=regime,
+        confidence=confidence,
+        reason="unit-test",
+        updated_at=time.time(),
+        adjustments={},
+    )
+
+
+def test_market_regime_detector_ingest_tick_produces_snapshot() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector)
+
+    tick = {
+        "symbol": "NIFTY",
+        "regime": "trend",
+        "confidence": 0.71,
+        "reason": "unit-test",
+    }
+
+    snapshot = detector.ingest_tick(tick)
+    assert snapshot is not None
+
+    latest = manager.get_latest_snapshot()
+    assert latest is not None
+    assert latest.regime == "trend"
+    assert latest.confidence == snapshot.confidence
+
+
+def test_market_regime_manager_tracks_snapshot() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector)
+    snapshot = _make_snapshot("trend", 0.75)
+    manager.ingest_snapshot(snapshot)
+
+    assert manager.get_current_regime() == "trend"
+    assert manager.get_regime_confidence() == snapshot.confidence
+    history = manager.get_history(limit=1)
+    assert history and history[-1].regime == "trend"
+
+
+def test_market_regime_manager_blocks_high_risk_regime() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector)
+    manager.ingest_snapshot(_make_snapshot("event", 0.82))
+
+    allowed = manager.can_trade()
+    assert not allowed
+    reasons = manager.get_filter_reasons()
+    assert any("regime_block_event" in reason for reason in reasons)
+    stats = manager.get_regime_filter_stats()
+    assert stats.get("block") == 1
+
+
+def test_market_regime_manager_bypass_overrides_block() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector)
+    manager.ingest_snapshot(_make_snapshot("event", 0.9))
+    manager.set_regime_filter_bypass(True)
+
+    allowed = manager.can_trade()
+    assert allowed
+    assert manager.get_regime_filter_bypass() is True
+    stats = manager.get_regime_filter_stats()
+    assert stats.get("bypass") == 1
+
+
+def test_market_regime_manager_builds_diagnostics() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector)
+    snapshot = _make_snapshot("trend", 0.65)
+    manager.ingest_snapshot(snapshot)
+    manager.can_trade()
+
+    diagnostics = manager.build_diagnostics()
+    assert diagnostics["current"]["regime"] == "trend"
+    assert isinstance(diagnostics.get("stats"), dict)
+    assert diagnostics.get("history")
+
+
+def test_market_regime_manager_fail_closed_blocks_on_error() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector, fail_closed=True)
+
+    class ExplodingLock:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __enter__(self) -> None:  # noqa: D401 - test stub
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("boom")
+
+        def __exit__(self, *args: object) -> bool:  # noqa: D401 - test stub
+            return False
+
+    manager._lock = ExplodingLock()  # type: ignore[assignment]
+
+    allowed = manager.can_trade()
+    assert allowed is False
+    reasons = manager.get_filter_reasons()
+    assert "regime_fail_closed_error" in reasons
+
+
+def test_regime_transition_requires_consecutive_confirmations() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector, transition_confirmations=2)
+    manager.ingest_snapshot(_make_snapshot("trend", 0.75))
+
+    manager.ingest_snapshot(_make_snapshot("range", 0.70))
+    assert manager.get_current_regime() == "trend"
+    assert manager.get_raw_snapshot() is not None
+    assert manager.get_raw_snapshot().regime == "range"
+    diagnostics = manager.build_diagnostics()
+    assert diagnostics["transition"]["pending_regime"] == "RANGE"
+    assert diagnostics["transition"]["pending_count"] == 1
+
+    manager.ingest_snapshot(_make_snapshot("range", 0.72))
+    assert manager.get_current_regime() == "range"
+    diagnostics = manager.build_diagnostics()
+    assert diagnostics["transition"]["pending_regime"] is None
+    assert diagnostics["transition"]["pending_count"] == 0
+
+
+def test_transient_regime_flip_does_not_replace_stable_state() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector, transition_confirmations=2)
+    manager.ingest_snapshot(_make_snapshot("trend", 0.80))
+
+    manager.ingest_snapshot(_make_snapshot("range", 0.70))
+    manager.ingest_snapshot(_make_snapshot("trend", 0.78))
+
+    assert manager.get_current_regime() == "trend"
+    diagnostics = manager.build_diagnostics()
+    assert diagnostics["transition"]["pending_regime"] is None
+
+
+def test_high_risk_regime_escalates_immediately() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector, transition_confirmations=3)
+    manager.ingest_snapshot(_make_snapshot("trend", 0.80))
+
+    manager.ingest_snapshot(_make_snapshot("event", 0.82))
+
+    assert manager.get_current_regime() == "event"
+    assert manager.can_trade() is False
+    assert "regime_block_event" in manager.get_filter_reasons()
+
+
+def test_low_confidence_raw_observation_blocks_without_flipping_stable_state() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector, transition_confirmations=2)
+    manager.ingest_snapshot(_make_snapshot("trend", 0.80))
+
+    manager.ingest_snapshot(_make_snapshot("range", 0.20))
+
+    assert manager.get_current_regime() == "trend"
+    assert manager.can_trade() is False
+    assert "confidence_below_floor" in manager.get_filter_reasons()
+
+
+def test_unknown_raw_regime_fails_closed_without_overwriting_stable_state() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector, transition_confirmations=2)
+    manager.ingest_snapshot(_make_snapshot("trend", 0.80))
+
+    manager.ingest_snapshot(_make_snapshot("unmapped_state", 0.90))
+
+    assert manager.get_current_regime() == "trend"
+    assert manager.can_trade() is False
+    assert "regime_unknown" in manager.get_filter_reasons()
+
+
+def test_duplicate_snapshot_does_not_count_as_second_confirmation() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector, transition_confirmations=2)
+    manager.ingest_snapshot(_make_snapshot("trend", 0.80))
+    candidate = _make_snapshot("range", 0.70)
+
+    manager.ingest_snapshot(candidate)
+    manager.ingest_snapshot(candidate)
+
+    assert manager.get_current_regime() == "trend"
+    diagnostics = manager.build_diagnostics()
+    assert diagnostics["transition"]["pending_regime"] == "RANGE"
+    assert diagnostics["transition"]["pending_count"] == 1
+
+
+def test_regime_manager_defaults_match_production_safety_contract() -> None:
+    manager = MarketRegimeManager(MarketRegimeDetector())
+
+    assert manager.min_confidence == 0.40
+    assert manager.stale_after_seconds == 300.0
+    assert manager.fail_closed is True
+    assert manager.transition_confirmations == 2
+
+
+def test_price_only_tick_cannot_replace_confirmed_trend_with_range() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector)
+    manager.ingest_snapshot(_make_snapshot("trend", 0.8))
+
+    assert detector.ingest_tick({"symbol": "NIFTY", "price": 22750.0}) is None
+    assert detector.ingest_tick({"symbol": "NIFTY", "ltp": 22748.5}) is None
+    assert manager.get_current_regime() == "trend"
+    assert manager.get_raw_snapshot().regime == "trend"
+
+
+def test_feature_bearing_tick_can_update_regime_normally() -> None:
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector)
+
+    snapshot = detector.ingest_tick(
+        {"symbol": "NIFTY", "adx": 32.0, "price": 22750.0, "atr": 14.0}
+    )
+
+    assert snapshot is not None
+    assert snapshot.regime == "trend"
+    assert manager.get_current_regime() == "trend"
+
+
+def test_unknown_observation_does_not_validate_retained_trend() -> None:
+    """Raw UNKNOWN is a rejected quality gate despite a retained stable TREND."""
+    manager = MarketRegimeManager(MarketRegimeDetector())
+    manager.ingest_snapshot(_make_snapshot("trend", 0.80))
+    manager.ingest_snapshot(_make_snapshot("unknown", 0.0))
+    assert manager.get_latest_snapshot().regime == "trend"
+    assert manager.get_raw_snapshot().regime == "unknown"
+    assert manager.can_trade() is False
+    reasons = manager.get_filter_reasons()
+    assert reasons[0] == "regime_unknown"
+    assert "confidence_below_floor" in reasons
+    diagnostic = manager.build_diagnostics()
+    assert diagnostic["current"]["regime"] == "trend"
+    assert diagnostic["raw"]["regime"] == "unknown"
+
+
+def test_regime_log_throttle_keys_ignore_context_but_preserve_real_reasons(
+    monkeypatch,
+) -> None:
+    from nifty_scalper_bot.core import market_regime_manager
+
+    calls = []
+    monkeypatch.setattr(
+        market_regime_manager,
+        "log_throttled",
+        lambda logger, key, msg, *args, **kwargs: calls.append((key, args, kwargs)),
+    )
+    manager = MarketRegimeManager(MarketRegimeDetector())
+    snapshot = _make_snapshot("unknown", 0.5)
+    for allowed, reasons in (
+        (False, ("regime_block_unknown", "ctx_a")),
+        (True, ("ctx_b",)),
+        (False, ("regime_block_unknown", "ctx_c")),
+        (False, ("regime_block_intrabar_spot_shock",)),
+    ):
+        manager._emit_decision_log(
+            allowed=allowed, bypassed=False, reasons=reasons, snapshot=snapshot
+        )
+    assert calls[0][0] == calls[2][0]
+    assert calls[0][0] != calls[1][0]
+    assert calls[0][0] != calls[3][0]
+    assert calls[2][2]["extra"]["reasons"] == [
+        "regime_block_unknown",
+        "ctx_c",
+    ]
+    assert calls[2][2]["interval_sec"] == 60.0

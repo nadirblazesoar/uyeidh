@@ -1,0 +1,430 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+from datetime import datetime, timedelta, timezone
+
+from nifty_scalper_bot.strategies.bar_builder import OneMinuteBar
+from nifty_scalper_bot.strategies.runner import StrategyRunner
+
+
+def _bar(ts: datetime, close: float) -> OneMinuteBar:
+    return OneMinuteBar(
+        open=close,
+        high=close,
+        low=close,
+        close=close,
+        volume=10,
+        start=ts,
+        end=ts + timedelta(seconds=59),
+        synthetic=False,
+    )
+
+
+def test_gap_repair_skips_small_option_gap() -> None:
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._main_loop = None
+    runner._gap_repair_inflight = set()
+    runner._load_history_cache = lambda _s: []
+    runner._logger = type('L', (), {'warning': lambda *a, **k: None})()
+    prev_bar = _bar(datetime(2026, 1, 1, 9, 15, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(datetime(2026, 1, 1, 9, 17, tzinfo=timezone.utc), 101.0)
+    repaired = runner._repair_candle_gap('NFO:NIFTY26JAN25000CE', prev_bar, incoming)
+    assert repaired == []
+
+
+def test_gap_repair_does_not_fabricate_underlying_minutes_without_source() -> None:
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._main_loop = None
+    runner._gap_repair_inflight = set()
+    runner._load_history_cache = lambda _s: []
+    runner._logger = type('L', (), {'warning': lambda *a, **k: None, 'info': lambda *a, **k: None})()
+    prev_bar = _bar(datetime(2026, 1, 1, 9, 15, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(datetime(2026, 1, 1, 9, 20, tzinfo=timezone.utc), 101.0)
+    repaired = runner._repair_candle_gap('NSE:NIFTY', prev_bar, incoming)
+    assert repaired == []
+
+
+def test_gap_repair_does_not_create_synthetic_option_bars() -> None:
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._main_loop = None
+    runner._gap_repair_inflight = set()
+    runner._load_history_cache = lambda _s: []
+    runner._logger = type('L', (), {'warning': lambda *a, **k: None, 'info': lambda *a, **k: None})()
+    runner._should_log_throttled = lambda *_a, **_k: False
+    prev_bar = _bar(datetime(2026, 1, 1, 9, 15, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(datetime(2026, 1, 1, 9, 20, tzinfo=timezone.utc), 101.0)
+    repaired = runner._repair_candle_gap('NFO:NIFTY26JAN25000CE', prev_bar, incoming)
+    assert repaired == []
+
+
+def test_backfill_skips_in_progress_partial_minute_and_dedupes() -> None:
+    """Zerodha minute history includes the current PARTIAL candle. Backfill
+    must skip it (the live builder owns the current minute) or the correct
+    closed bar is later dropped as out-of-order and indicators keep the
+    partial OHLC (observed all-day in the 2026-07-06 Railway logs)."""
+    import logging
+    from datetime import datetime, timedelta, timezone
+
+    from nifty_scalper_bot.strategies.runner import OneMinuteBar, StrategyRunner
+
+    r = StrategyRunner.__new__(StrategyRunner)
+    r._logger = logging.getLogger("test")
+    r._last_bar_ts = {}
+    r._symbol_history = {}
+    r._should_log_throttled = lambda _k, _s: True
+
+    now_min = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+
+    # Monotonic gate: equal-ts duplicate and older bar are both dropped.
+    r._last_bar_ts["X"] = now_min
+    dup = OneMinuteBar(open=1, high=1, low=1, close=1, volume=0,
+                       start=now_min, end=now_min + timedelta(minutes=1))
+    r._ingest_bar("X", dup)
+    older = OneMinuteBar(open=1, high=1, low=1, close=1, volume=0,
+                         start=now_min - timedelta(minutes=2),
+                         end=now_min - timedelta(minutes=1))
+    r._ingest_bar("X", older)
+    assert r._last_bar_ts["X"] == now_min
+
+    # Backfill ingest: current (partial) minute skipped, closed minute kept.
+    seen: list = []
+    r._ingest_bar = lambda _s, bar, is_backfill=False: seen.append(bar.start)
+    r._ingest_historical_bar_unlocked(
+        {"symbol": "X", "timestamp": now_min, "open": 1, "high": 1,
+         "low": 1, "close": 1, "volume": 0}
+    )
+    assert seen == [], "partial current-minute bar must not be ingested"
+    closed_ts = now_min - timedelta(minutes=1)
+    r._ingest_historical_bar_unlocked(
+        {"symbol": "X", "timestamp": closed_ts, "open": 1, "high": 1,
+         "low": 1, "close": 1, "volume": 0}
+    )
+    assert seen == [closed_ts]
+
+
+def test_overlapping_historical_backfill_cannot_duplicate_live_runner_minute() -> None:
+    """Delayed history callbacks are idempotent against an already closed bar."""
+    import logging
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._logger = logging.getLogger("test_runner_backfill_identity")
+    runner._should_log_throttled = lambda *_a: False
+    minute = datetime(2026, 10, 21, 3, 52, tzinfo=timezone.utc)
+    recent = _bar(minute, 120.0)
+    symbol = "NFO:NIFTY26OCT23100CE"
+    runner._last_bar_ts = {symbol: minute}
+    runner._symbol_history = {symbol: [recent]}
+
+    runner._ingest_bar(symbol, _bar(minute, 121.0), is_backfill=True)
+    runner._ingest_bar(
+        symbol, _bar(minute - timedelta(minutes=1), 119.0), is_backfill=True
+    )
+
+    assert runner._symbol_history[symbol] == [recent]
+    assert runner._last_bar_ts[symbol] == minute
+
+
+def test_gap_repair_accepts_only_observed_historical_minute() -> None:
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._main_loop = None
+    runner._gap_repair_inflight = set()
+    runner._should_log_throttled = lambda *_a, **_k: False
+    runner._logger = type("L", (), {"info": lambda *a, **k: None})()
+    prev = _bar(datetime(2026, 1, 1, 9, 15, tzinfo=timezone.utc), 100)
+    incoming = _bar(datetime(2026, 1, 1, 9, 20, tzinfo=timezone.utc), 102)
+    confirmed = prev.timestamp + timedelta(minutes=2)
+    runner._load_history_cache = lambda _s: [
+        {
+            "timestamp": confirmed,
+            "open": 100.5,
+            "high": 101.5,
+            "low": 100,
+            "close": 101,
+            "volume": 25,
+        }
+    ]
+
+    repaired = runner._repair_candle_gap("NFO:NIFTY26JUNFUT", prev, incoming)
+
+    assert len(repaired) == 1
+    assert repaired[0].timestamp == confirmed
+    assert repaired[0].synthetic is False
+    assert repaired[0].volume == 25
+
+
+def _canonical_live_bar_runner() -> StrategyRunner:
+    """Minimal real _ingest_bar path without network, orders or broker state."""
+    import logging
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._logger = logging.getLogger("test.canonical_close_live_version")
+    runner._lock = __import__("threading").RLock()
+    runner._active_symbols = set()
+    runner._data_phase = {}
+    runner._symbol_state = {}
+    runner._symbol_states = {}
+    runner._symbol_history = {}
+    runner._last_bar_ts = {}
+    runner._candle_versions = {"NFO:NIFTY26N1725100CE": 0}
+    runner._live_bar_seen = set()
+    runner._vwap_state = {}
+    runner._hydration_ready_streak = {}
+    runner._bracket_manager = None
+    runner._update_symbol_readiness = lambda _symbol: None
+    runner._should_log_throttled = lambda *_args, **_kwargs: False
+
+    class Indicators:
+        def __init__(self):
+            self.bars = []
+
+        def update_bar(self, _symbol, bar):
+            self.bars.append(bar.timestamp)
+
+        def get_vwap(self, _symbol):
+            return 110.0
+
+    runner._indicator_engine = Indicators()
+    return runner
+
+
+def _canonical_test_bar(minute: datetime, source: str) -> dict:
+    return {
+        "symbol": "NFO:NIFTY26N1725100CE",
+        "timestamp": minute,
+        "open": 110.0,
+        "high": 112.0,
+        "low": 109.0,
+        "close": 111.0,
+        "volume": 65_000,
+        "source": source,
+    }
+
+
+def test_closed_ws_and_clock_flush_bars_advance_live_versions() -> None:
+    """Only finalized MDM publications change LIVE provenance or live VWAP."""
+    symbol = "NFO:NIFTY26N1725100CE"
+    now_minute = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    minute = now_minute - timedelta(minutes=3)
+    for canonical_source in ("ws_candle", "clock_flush_candle"):
+        runner = _canonical_live_bar_runner()
+        runner.ingest_historical_bar(_canonical_test_bar(minute, "historical"))
+        assert runner._candle_versions[symbol] == 0
+        assert runner._data_phase[symbol] == "HYDRATION"
+        assert symbol not in runner._live_bar_seen
+
+        closed = _canonical_test_bar(minute + timedelta(minutes=1), canonical_source)
+        runner.ingest_historical_bar(closed)
+        assert runner._candle_versions[symbol] == 1
+        assert runner._data_phase[symbol] == "LIVE"
+        assert symbol in runner._live_bar_seen
+        assert runner._symbol_state[symbol].vwap == 111.0
+        assert len(runner._indicator_engine.bars) == 2
+
+        runner.ingest_historical_bar(closed)
+        assert runner._candle_versions[symbol] == 1
+        assert len(runner._indicator_engine.bars) == 2
+
+        runner.ingest_historical_bar(
+            _canonical_test_bar(minute + timedelta(minutes=2), canonical_source)
+        )
+        assert runner._candle_versions[symbol] == 2
+        assert len(runner._indicator_engine.bars) == 3
+
+
+def test_rest_history_and_current_partial_never_mark_live() -> None:
+    """A current partial bar is never accepted, even with a WS source label."""
+    symbol = "NFO:NIFTY26N1725100CE"
+    runner = _canonical_live_bar_runner()
+    minute = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    runner.ingest_historical_bar(
+        _canonical_test_bar(minute - timedelta(minutes=2), "historical")
+    )
+    runner.ingest_historical_bar(
+        _canonical_test_bar(minute - timedelta(minutes=1), "rest_history")
+    )
+    runner.ingest_historical_bar(_canonical_test_bar(minute, "ws_candle"))
+    assert runner._candle_versions[symbol] == 0
+    assert runner._data_phase[symbol] == "HYDRATION"
+    assert len(runner._indicator_engine.bars) == 2
+
+
+def test_failed_indicator_update_keeps_completed_candle_retryable(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner._should_skip_live_nifty_candle",
+        lambda *_: False,
+    )
+    runner = _canonical_live_bar_runner()
+    symbol = "NFO:NIFTY26N1725100CE"
+    minute = datetime(2026, 11, 17, 4, 0, tzinfo=timezone.utc)
+    rows = [
+        _canonical_test_bar(minute + timedelta(minutes=i), "ws_candle")
+        for i in range(2)
+    ]
+    runner._candle_engines = {
+        symbol: SimpleNamespace(get_completed_tail=lambda _limit: rows)
+    }
+    update = runner._indicator_engine.update_bar
+
+    def unavailable(_symbol, _bar):
+        raise RuntimeError("indicator ingestion failed")
+
+    runner._indicator_engine.update_bar = unavailable
+    assert runner._ingest_live_canonical_completed_bars(symbol) is None
+    assert symbol not in runner._last_bar_ts
+    assert not runner._symbol_history.get(symbol)
+    assert runner._candle_versions[symbol] == 0
+
+    runner._indicator_engine.update_bar = update
+    accepted = runner._ingest_live_canonical_completed_bars(symbol)
+    assert accepted is not None
+    assert accepted.timestamp == minute + timedelta(minutes=1)
+    assert runner._indicator_engine.bars == [row["timestamp"] for row in rows]
+    assert runner._candle_versions[symbol] == 2
+    assert runner._ingest_live_canonical_completed_bars(symbol) is None
+
+
+def test_completed_underlying_refresh_precedes_bracket_statistics(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner._should_skip_live_nifty_candle",
+        lambda *_: False,
+    )
+    runner = _canonical_live_bar_runner()
+    symbol = "NSE:NIFTY"
+    runner._candle_versions[symbol] = 0
+    minute = datetime(2026, 11, 17, 4, 0, tzinfo=timezone.utc)
+    observed: list[str] = []
+    runner._strategy_manager = SimpleNamespace(
+        _regime_manager=SimpleNamespace(request_refresh=observed.append)
+    )
+    runner._bracket_manager = SimpleNamespace()
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("ATR unavailable")
+
+    runner._indicator_engine.compute_atr = unavailable
+    runner._ingest_bar(symbol, _bar(minute, 24_000.0))
+    assert runner._last_bar_ts[symbol] == minute
+    assert runner._indicator_engine.bars == [minute]
+    assert observed == [symbol]
+    runner._ingest_bar(symbol, _bar(minute, 24_000.0))
+    assert observed == [symbol]
+
+
+def test_missing_single_minute_requests_canonical_recovery_without_disk_cache() -> None:
+    from types import SimpleNamespace
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    symbol = "NFO:NIFTY26JUNFUT"
+    runner._main_loop = SimpleNamespace(is_running=lambda: True)
+    runner._candle_engines = {
+        symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
+    }
+    runner._load_history_cache = lambda _s: (_ for _ in ()).throw(
+        AssertionError("live gap recovery must not read the disk cache")
+    )
+    runner._required_bars_for_symbol = lambda _s: 40
+    runner._history_role_for_symbol = lambda _s: "futures_context"
+    calls = []
+    runner._schedule_runtime_history_ensure = lambda *a, **k: calls.append((a, k))
+    previous = _bar(datetime(2026, 12, 4, 4, 0, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(previous.timestamp + timedelta(minutes=2), 102.0)
+
+    assert runner._repair_candle_gap(symbol, previous, incoming) == []
+    assert len(calls) == 1
+    assert calls[0][0] == (symbol,)
+    assert calls[0][1]["phase"] == "recovery"
+    assert calls[0][1]["reason"] == "recovery_gap_fill"
+    assert calls[0][1]["required_bars"] == 40
+
+
+def test_nonselected_basket_gap_uses_bounded_readiness_repair_when_flat() -> None:
+    from types import SimpleNamespace
+
+    symbol = "NFO:NIFTY26DEC26000CE"
+    previous = _bar(datetime(2026, 12, 10, 4, 0, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(previous.timestamp + timedelta(minutes=2), 102.0)
+    for role, in_basket, position, pending, expected in (
+        ("option_context", True, False, False, False),
+        ("option_context", True, True, False, True),
+        ("option_context", True, False, True, True),
+        ("option_context", False, False, False, True),
+        ("selected_option", True, False, False, True),
+    ):
+        runner = StrategyRunner.__new__(StrategyRunner)
+        runner._main_loop = SimpleNamespace(is_running=lambda: True)
+        runner._candle_engines = {
+            symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
+        }
+        runner._active_basket_all_symbols = {symbol} if in_basket else set()
+        runner._runtime_history_ensurer = lambda *a, **k: None
+        runner._position_manager = SimpleNamespace(
+            has_position=lambda _s: position,
+            get_pending_orders=lambda _s: [object()] if pending else [],
+        )
+        runner._required_bars_for_symbol = lambda _s: 5
+        runner._history_role_for_symbol = lambda _s: role
+        calls = []
+        runner._schedule_runtime_history_ensure = lambda *a, **k: calls.append((a, k))
+
+        assert runner._repair_candle_gap(symbol, previous, incoming) == []
+        assert bool(calls) is expected
+
+
+def test_overnight_gap_does_not_request_intraday_recovery() -> None:
+    from types import SimpleNamespace
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    symbol = "NFO:NIFTY26JUNFUT"
+    runner._main_loop = SimpleNamespace(is_running=lambda: True)
+    runner._candle_engines = {
+        symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
+    }
+
+    def unexpected_recovery(*args, **kwargs):
+        raise AssertionError("overnight closure is not an intraday gap")
+
+    runner._schedule_runtime_history_ensure = unexpected_recovery
+    previous = _bar(datetime(2026, 12, 3, 9, 59, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(datetime(2026, 12, 4, 3, 45, tzinfo=timezone.utc), 102.0)
+    assert runner._repair_candle_gap(symbol, previous, incoming) == []
+
+
+def test_retired_option_gap_does_not_rehydrate_after_committed_rotation() -> None:
+    from types import SimpleNamespace
+
+    symbol = "NFO:NIFTY26DEC26000CE"
+    ce = "NFO:NIFTY26DEC25650CE"
+    pe = "NFO:NIFTY26DEC25650PE"
+    previous = _bar(datetime(2026, 12, 16, 8, 50, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(previous.timestamp + timedelta(minutes=2), 102.0)
+    for committed, pending_selection, position, pending_order, expected in (
+        (True, False, False, False, False),
+        (False, False, False, False, True),
+        (True, True, False, False, True),
+        (True, False, True, False, True),
+        (True, False, False, True, True),
+    ):
+        runner = StrategyRunner.__new__(StrategyRunner)
+        runner._main_loop = SimpleNamespace(is_running=lambda: True)
+        runner._candle_engines = {
+            symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
+        }
+        runner._active_basket_all_symbols = {ce, pe} if committed else set()
+        runner._active_selected_ce = ce
+        runner._active_selected_pe = pe
+        runner._active_option_symbols = {ce, pe}
+        runner._pending_selected_ce = symbol if pending_selection else None
+        runner._runtime_history_ensurer = lambda *a, **k: None
+        runner._position_manager = SimpleNamespace(
+            has_position=lambda _s: position,
+            get_pending_orders=lambda _s: [object()] if pending_order else [],
+        )
+        runner._required_bars_for_symbol = lambda _s: 5
+        runner._history_role_for_symbol = lambda _s: "option_context"
+        calls = []
+        runner._schedule_runtime_history_ensure = lambda *a, **k: calls.append((a, k))
+
+        assert runner._repair_candle_gap(symbol, previous, incoming) == []
+        assert bool(calls) is expected
